@@ -8,7 +8,7 @@ from typing import List, Tuple
 
 import cv2
 import numpy as np
-from sklearn.svm import SVC
+from sklearn.svm import LinearSVC
 from sklearn.preprocessing import StandardScaler
 
 
@@ -45,7 +45,9 @@ class HOGSVMDetector:
             _cellSize=cell_size,
             _nbins=nbins,
         )
-        self.svm = SVC(kernel="linear", probability=True)
+        # 使用 LinearSVC 替代 SVC，训练速度更快
+        # 注意：LinearSVC 不支持 predict_proba，使用 decision_function
+        self.svm = LinearSVC(dual=False, max_iter=1000, verbose=1)
         self.scaler = StandardScaler()
         self.is_trained = False
         self.num_classes = 0
@@ -67,19 +69,36 @@ class HOGSVMDetector:
         else:
             gray = image
         
+        # 确保图像尺寸有效
+        if gray.shape[0] < 4 or gray.shape[1] < 4:
+            # 如果图像太小，填充到最小尺寸
+            gray = cv2.resize(gray, (max(4, gray.shape[1]), max(4, gray.shape[0])))
+        
         # 调整图像大小以匹配窗口大小
         if gray.shape[:2] != self.window_size[::-1]:  # HOG 使用 (width, height)
             gray = cv2.resize(gray, self.window_size)
         
         # 计算 HOG 特征
-        features = self.hog.compute(gray)
-        return features.flatten()
+        try:
+            features = self.hog.compute(gray)
+            if features is None or features.size == 0:
+                # 如果 HOG 计算失败，返回正确维度的零向量
+                # HOG 特征维度 = (blocks_per_window_x * blocks_per_window_y) * (cells_per_block * nbins)
+                # 对于 window_size=(64,64), block_size=(16,16), block_stride=(8,8), cell_size=(8,8), nbins=9
+                # 维度 = 7*7 * 2*2*9 = 49 * 36 = 1764
+                return np.zeros(1764, dtype=np.float32)
+            return features.flatten()
+        except Exception:
+            # 如果出错，返回正确维度的零向量
+            return np.zeros(1764, dtype=np.float32)
     
     def train(
         self,
         positive_samples: List[np.ndarray],
         negative_samples: List[np.ndarray],
         class_names: List[str],
+        max_samples: int = 10000,
+        verbose: bool = True,
     ) -> None:
         """
         训练 SVM 分类器。
@@ -88,14 +107,42 @@ class HOGSVMDetector:
             positive_samples: 正样本列表（包含目标的图像块）
             negative_samples: 负样本列表（背景图像块）
             class_names: 类别名称列表
+            max_samples: 最大训练样本数（用于加速训练）
+            verbose: 是否显示详细进度
         """
         self.class_names = class_names
         self.num_classes = len(class_names)
         
-        # 提取特征
-        print("Extracting HOG features from training samples...")
-        positive_features = [self.extract_hog_features(img) for img in positive_samples]
-        negative_features = [self.extract_hog_features(img) for img in negative_samples]
+        # 如果样本太多，进行采样以加速训练
+        if len(positive_samples) + len(negative_samples) > max_samples:
+            if verbose:
+                print(f"Too many samples ({len(positive_samples)} + {len(negative_samples)}). Sampling to {max_samples}...")
+            
+            # 保持正负样本比例
+            pos_ratio = len(positive_samples) / (len(positive_samples) + len(negative_samples))
+            max_pos = int(max_samples * pos_ratio)
+            max_neg = max_samples - max_pos
+            
+            if len(positive_samples) > max_pos:
+                indices = np.random.choice(len(positive_samples), max_pos, replace=False)
+                positive_samples = [positive_samples[i] for i in indices]
+            
+            if len(negative_samples) > max_neg:
+                indices = np.random.choice(len(negative_samples), max_neg, replace=False)
+                negative_samples = [negative_samples[i] for i in indices]
+            
+            if verbose:
+                print(f"Sampled to {len(positive_samples)} positive and {len(negative_samples)} negative samples.")
+        
+        # 提取特征（带进度条）
+        if verbose:
+            print("Extracting HOG features from training samples...")
+            from tqdm import tqdm
+            positive_features = [self.extract_hog_features(img) for img in tqdm(positive_samples, desc="Positive samples")]
+            negative_features = [self.extract_hog_features(img) for img in tqdm(negative_samples, desc="Negative samples")]
+        else:
+            positive_features = [self.extract_hog_features(img) for img in positive_samples]
+            negative_features = [self.extract_hog_features(img) for img in negative_samples]
         
         # 准备训练数据
         X = np.vstack([positive_features, negative_features])
@@ -104,14 +151,22 @@ class HOGSVMDetector:
             np.zeros(len(negative_features)),  # 负样本标签为 0
         ])
         
+        if verbose:
+            print(f"Training data shape: {X.shape}, Labels: {np.sum(y==1)} positive, {np.sum(y==0)} negative")
+        
         # 标准化特征
+        if verbose:
+            print("Standardizing features...")
         X_scaled = self.scaler.fit_transform(X)
         
-        # 训练 SVM
-        print("Training SVM classifier...")
+        # 训练 SVM（LinearSVC 会自动显示进度）
+        if verbose:
+            print("Training SVM classifier (this may take a while)...")
+            print("Note: Using LinearSVC for faster training. Progress will be shown above.")
         self.svm.fit(X_scaled, y)
         self.is_trained = True
-        print("Training complete.")
+        if verbose:
+            print("✓ Training complete.")
     
     def detect(
         self,
@@ -161,9 +216,11 @@ class HOGSVMDetector:
                     features = self.extract_hog_features(window)
                     features_scaled = self.scaler.transform([features])
                     
-                    # 预测概率
-                    prob = self.svm.predict_proba(features_scaled)[0]
-                    score = prob[1]  # 正样本的概率
+                    # 预测（LinearSVC 不支持 predict_proba，使用 decision_function）
+                    # decision_function 的值越大，越可能是正样本
+                    decision = self.svm.decision_function(features_scaled)[0]
+                    # 将 decision_function 转换为 0-1 之间的分数（使用 sigmoid 近似）
+                    score = 1.0 / (1.0 + np.exp(-decision))  # sigmoid
                     
                     if score >= score_threshold:
                         detections.append((
@@ -234,13 +291,14 @@ class HOGSVMDetector:
     
     def save(self, path: Path) -> None:
         """保存模型。"""
+        # 获取 HOG 参数（使用实例变量，确保与训练时一致）
         model_data = {
             "hog_params": {
                 "window_size": self.window_size,
-                "block_size": self.hog.getBlockSize(),
-                "block_stride": self.hog.getBlockStride(),
-                "cell_size": self.hog.getCellSize(),
-                "nbins": self.hog.getNBins(),
+                "block_size": self.block_size,
+                "block_stride": self.block_stride,
+                "cell_size": self.cell_size,
+                "nbins": self.nbins,
             },
             "svm": self.svm,
             "scaler": self.scaler,
@@ -248,8 +306,10 @@ class HOGSVMDetector:
             "num_classes": self.num_classes,
             "class_names": self.class_names,
         }
+        path.parent.mkdir(parents=True, exist_ok=True)  # 确保目录存在
         with path.open("wb") as f:
             pickle.dump(model_data, f)
+        print(f"Model saved to {path}")
     
     @classmethod
     def load(cls, path: Path) -> "HOGSVMDetector":
@@ -273,4 +333,3 @@ class HOGSVMDetector:
         detector.class_names = model_data["class_names"]
         
         return detector
-

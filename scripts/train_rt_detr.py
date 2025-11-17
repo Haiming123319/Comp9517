@@ -64,6 +64,11 @@ def main() -> None:
         default="agropest_rtdetr",
         help="Experiment name.",
     )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume training from last checkpoint.",
+    )
     
     args = parser.parse_args()
     
@@ -71,15 +76,29 @@ def main() -> None:
     model = RTDETR(args.model)
     
     # 训练
-    model.train(
-        data=args.data,
-        epochs=args.epochs,
-        imgsz=args.imgsz,
-        batch=args.batch,
-        device=args.device or None,
-        project=args.project,
-        name=args.name,
-    )
+    train_kwargs = {
+        "data": args.data,
+        "epochs": args.epochs,
+        "imgsz": args.imgsz,
+        "batch": args.batch,
+        "device": args.device or None,
+        "project": args.project,
+        "name": args.name,
+    }
+    
+    # 如果指定resume，尝试从last.pt恢复
+    if args.resume:
+        last_ckpt = Path(args.project) / args.name / "weights" / "last.pt"
+        if last_ckpt.exists():
+            print(f"Resuming from checkpoint: {last_ckpt}")
+            # 直接使用检查点文件作为模型路径来恢复训练
+            model = RTDETR(str(last_ckpt))
+            train_kwargs["resume"] = True
+        else:
+            print(f"Warning: Resume requested but checkpoint not found at {last_ckpt}")
+            print("Starting fresh training...")
+    
+    model.train(**train_kwargs)
     
     print(f"\n✓ Training complete. Results saved to {args.project}/{args.name}")
 

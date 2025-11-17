@@ -24,11 +24,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
     parser.add_argument("--save-json", action="store_true", help="Save COCO-format predictions during validation.")
     parser.add_argument("--half", action="store_true", help="Use half precision (FP16) training.")
+    parser.add_argument("--amp", action="store_true", help="Use automatic mixed precision (AMP) training.")
+    parser.add_argument("--cache", type=str, default="", help="Cache images (ram/disk).")
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    
+    # 禁用cudnn benchmark以提高稳定性（某些CUDA错误可能与此相关）
+    import torch
+    torch.backends.cudnn.benchmark = False
+    
     model = YOLO(args.model)
 
     train_args: Dict[str, Any] = {
@@ -47,6 +54,12 @@ def main() -> None:
         "save_json": args.save_json,
         "half": args.half,
     }
+    
+    # 添加可选参数
+    if args.amp:
+        train_args["amp"] = True
+    if args.cache:
+        train_args["cache"] = args.cache
 
     Path(args.project).mkdir(parents=True, exist_ok=True)
     model.train(**train_args)

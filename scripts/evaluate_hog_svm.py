@@ -14,6 +14,7 @@ if str(_project_root) not in sys.path:
 
 import cv2
 import numpy as np
+import torch
 from tqdm import tqdm
 
 from src.datasets.agropest import AgroPestDataset
@@ -51,12 +52,27 @@ def evaluate_hog_svm(
     all_targets = []
     
     print("Evaluating HOG+SVM model...")
+    total_detections = 0
     for idx in tqdm(range(len(dataset)), desc="Processing images"):
         image, target = dataset[idx]
         
         # 转换为 numpy 数组（BGR 格式）
-        if isinstance(image, np.ndarray):
+        if isinstance(image, torch.Tensor):
+            # PyTorch Tensor: (C, H, W) -> (H, W, C)
+            img_array = image.permute(1, 2, 0).numpy()
+            if img_array.max() <= 1.0:
+                img_array = (img_array * 255).astype(np.uint8)
+            # RGB -> BGR
+            img_array = cv2.cvtColor(img_array, cv2.COLOR_RGB2BGR)
+        elif isinstance(image, np.ndarray):
             img_array = image.copy()
+            # 如果是 CHW 格式，转换为 HWC
+            if len(img_array.shape) == 3 and img_array.shape[0] == 3:
+                img_array = np.transpose(img_array, (1, 2, 0))
+            if img_array.max() <= 1.0:
+                img_array = (img_array * 255).astype(np.uint8)
+            if len(img_array.shape) == 3 and img_array.shape[2] == 3:
+                img_array = cv2.cvtColor(img_array, cv2.COLOR_RGB2BGR)
         else:
             img_array = np.array(image)
             if img_array.max() <= 1.0:
@@ -66,6 +82,11 @@ def evaluate_hog_svm(
         
         # 检测
         detections = detector.detect(img_array, score_threshold=score_threshold)
+        total_detections += len(detections)
+        
+        # 每处理 50 张图像输出一次统计信息
+        if (idx + 1) % 50 == 0:
+            print(f"\n[进度更新] 已处理 {idx + 1}/{len(dataset)} 张图像，累计检测到 {total_detections} 个目标")
         
         # 转换为标准格式
         gt_boxes = target["boxes"].numpy()
@@ -194,6 +215,39 @@ def main() -> None:
         with output_path.open("w", encoding="utf-8") as f:
             json.dump(results, f, indent=2)
         print(f"\n✓ Results saved to {output_path}")
+        
+        # 自动生成可视化图像
+        try:
+            from scripts.generate_hog_svm_visuals import generate_visualizations_from_evaluation
+            import yaml
+            
+            # 加载类别名称
+            yaml_path = Path("agropest.yaml")
+            if yaml_path.exists():
+                with yaml_path.open("r", encoding="utf-8") as f:
+                    data_cfg = yaml.safe_load(f)
+                class_names = data_cfg.get("names", [])
+            else:
+                class_names = []
+            
+            if class_names:
+                figures_dir = output_path.parent / "figures"
+                print(f"\n生成可视化图像到 {figures_dir}...")
+                generate_visualizations_from_evaluation(
+                    model_path=Path(args.model),
+                    metrics_json_path=output_path,
+                    data_root=Path(args.data_root),
+                    split=args.split,
+                    output_dir=figures_dir,
+                    class_names=class_names,
+                    score_threshold=args.score_threshold,
+                )
+            else:
+                print("⚠️  无法加载类别名称，跳过可视化生成")
+        except Exception as e:
+            print(f"⚠️  生成可视化图像时出错: {e}")
+            import traceback
+            traceback.print_exc()
     
     # 打印结果
     print(json.dumps(results, indent=2))

@@ -44,6 +44,7 @@ class TrainerConfig:
     patience: int = 10
     classification_iou: float = 0.5
     save_every: int = 5
+    gradient_accumulation_steps: int = 1  # 梯度累积步数，用于低显存环境
 
 
 class FasterRCNNTrainer:
@@ -51,7 +52,9 @@ class FasterRCNNTrainer:
         self.cfg = cfg
         self.device = torch.device(cfg.device if torch.cuda.is_available() else "cpu")
         self.output_dir = Path(cfg.output_dir)
+        # 确保输出目录在初始化时就创建
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        print(f"Output directory: {self.output_dir.absolute()}")
 
         self.train_dataset = AgroPestDataset(data_root=cfg.data_root, split=cfg.split_train, transforms=None)
         self.val_dataset = AgroPestDataset(data_root=cfg.data_root, split=cfg.split_val, transforms=None)
@@ -119,8 +122,11 @@ class FasterRCNNTrainer:
         self.model.train()
         running_loss = 0.0
         batches_processed = 0  # 实际处理的批次数量（排除空标注）
+        accumulation_steps = self.cfg.gradient_accumulation_steps
 
         progress = tqdm(self.train_loader, desc=f"Epoch {epoch+1}/{self.cfg.epochs}", unit="batch")
+        self.optimizer.zero_grad()  # 在 epoch 开始时清零梯度
+        
         for batch_idx, (images, targets) in enumerate(progress):
             # 过滤掉空标注的样本（没有标注框的图像）
             # Faster R-CNN 在训练时要求每个样本至少有一个标注框
@@ -140,24 +146,41 @@ class FasterRCNNTrainer:
             filtered_images = [img.to(self.device) for img in filtered_images]
             filtered_targets = self._move_targets_to_device(filtered_targets)
 
-            self.optimizer.zero_grad()
             # 使用新的 torch.amp API 替代已弃用的 torch.cuda.amp
             with torch.amp.autocast("cuda", enabled=self.cfg.amp):
                 loss_dict = self.model(filtered_images, filtered_targets)
                 losses = sum(loss for loss in loss_dict.values())
+                # 梯度累积：除以累积步数
+                losses = losses / accumulation_steps
 
+            # 反向传播
             if self.scaler is not None:
                 self.scaler.scale(losses).backward()
-                self.scaler.step(self.optimizer)
-                self.scaler.update()
             else:
                 losses.backward()
-                self.optimizer.step()
 
-            loss_value = losses.item()
+            # 梯度累积：每 accumulation_steps 步更新一次
+            if (batch_idx + 1) % accumulation_steps == 0:
+                if self.scaler is not None:
+                    self.scaler.step(self.optimizer)
+                    self.scaler.update()
+                else:
+                    self.optimizer.step()
+                self.optimizer.zero_grad()
+
+            loss_value = losses.item() * accumulation_steps  # 恢复原始损失值用于显示
             running_loss += loss_value
             batches_processed += 1
             progress.set_postfix({"loss": f"{loss_value:.4f}"})
+
+        # 处理剩余的梯度（如果最后一批不是 accumulation_steps 的倍数）
+        if batches_processed % accumulation_steps != 0:
+            if self.scaler is not None:
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+            else:
+                self.optimizer.step()
+            self.optimizer.zero_grad()
 
         avg_loss = running_loss / max(1, batches_processed)
         return avg_loss
@@ -195,57 +218,91 @@ class FasterRCNNTrainer:
         return evaluate_coco_map(self.model, self.val_loader, device=self.device)
 
     def train(self) -> Dict[str, float]:
+        # 确保输出目录存在
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        print(f"Training started. Output directory: {self.output_dir.absolute()}")
+        
         best_map = -math.inf
         epochs_without_improvement = 0
         history: List[Dict[str, float]] = []
 
-        for epoch in range(self.cfg.epochs):
-            epoch_start = time.time()
-            train_loss = self._train_one_epoch(epoch)
+        try:
+            for epoch in range(self.cfg.epochs):
+                epoch_start = time.time()
+                train_loss = self._train_one_epoch(epoch)
 
-            detection_metrics = self._evaluate_detection()
-            classification_metrics = self._evaluate_classification()
+                detection_metrics = self._evaluate_detection()
+                classification_metrics = self._evaluate_classification()
 
-            epoch_time = time.time() - epoch_start
+                epoch_time = time.time() - epoch_start
 
-            metrics_record = {
-                "epoch": epoch + 1,
-                "train_loss": float(train_loss),
-                "time_sec": float(epoch_time),
-                **{f"detection_{k}": v for k, v in detection_metrics.items()},
-                **{f"classification_{k}": v for k, v in classification_metrics.to_dict().items()},
-            }
-            history.append(metrics_record)
-            self._log_metrics(metrics_record)
+                metrics_record = {
+                    "epoch": epoch + 1,
+                    "train_loss": float(train_loss),
+                    "time_sec": float(epoch_time),
+                    **{f"detection_{k}": v for k, v in detection_metrics.items()},
+                    **{f"classification_{k}": v for k, v in classification_metrics.to_dict().items()},
+                }
+                history.append(metrics_record)
+                self._log_metrics(metrics_record)
 
-            current_map = detection_metrics.get("mAP", float("-inf"))
-            if current_map > best_map:
-                best_map = current_map
-                epochs_without_improvement = 0
-                self._save_checkpoint(epoch, best=True)
-            else:
-                epochs_without_improvement += 1
-
-            if self.scheduler is not None:
-                if isinstance(self.scheduler, ReduceLROnPlateau):
-                    self.scheduler.step(current_map)
+                current_map = detection_metrics.get("mAP", float("-inf"))
+                if current_map > best_map:
+                    best_map = current_map
+                    epochs_without_improvement = 0
+                    self._save_checkpoint(epoch, best=True)
                 else:
-                    self.scheduler.step()
+                    epochs_without_improvement += 1
 
-            if epochs_without_improvement >= self.cfg.patience:
-                print(f"Early stopping triggered at epoch {epoch+1}")
-                break
+                if self.scheduler is not None:
+                    if isinstance(self.scheduler, ReduceLROnPlateau):
+                        self.scheduler.step(current_map)
+                    else:
+                        self.scheduler.step()
 
-            if (epoch + 1) % self.cfg.save_every == 0:
-                self._save_checkpoint(epoch, best=False)
+                if epochs_without_improvement >= self.cfg.patience:
+                    print(f"Early stopping triggered at epoch {epoch+1}")
+                    break
+
+                if (epoch + 1) % self.cfg.save_every == 0:
+                    self._save_checkpoint(epoch, best=False)
+
+        except KeyboardInterrupt:
+            print("\nTraining interrupted by user. Saving current state...")
+            self._save_checkpoint(epoch if 'epoch' in locals() else 0, best=False)
+        except Exception as e:
+            print(f"\nError during training: {e}")
+            import traceback
+            traceback.print_exc()
+            # 尝试保存当前状态
+            try:
+                self._save_checkpoint(epoch if 'epoch' in locals() else 0, best=False)
+            except:
+                pass
+            raise
 
         history_path = self.output_dir / "training_history.json"
         with history_path.open("w", encoding="utf-8") as f:
             json.dump(history, f, indent=2)
+        
+        print(f"\n✓ Training complete. Results saved to {self.output_dir.absolute()}")
+        
+        # 自动生成训练可视化
+        try:
+            print("\nGenerating training visualizations...")
+            from scripts.generate_training_plots import plot_training_history
+            figures_dir = self.output_dir / "figures"
+            figures_dir.mkdir(exist_ok=True)
+            plot_training_history(history_path, figures_dir)
+        except Exception as e:
+            print(f"Warning: Failed to generate training plots: {e}")
 
         return history[-1] if history else {}
 
     def _save_checkpoint(self, epoch: int, *, best: bool) -> None:
+        # 确保输出目录存在
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        
         state = {
             "epoch": epoch + 1,
             "model_state": self.model.state_dict(),
@@ -257,28 +314,28 @@ class FasterRCNNTrainer:
             state["scaler_state"] = self.scaler.state_dict()
         suffix = "best" if best else f"epoch{epoch+1}"
         ckpt_path = self.output_dir / f"faster_rcnn_{suffix}.pth"
-        torch.save(state, ckpt_path)
+        
+        try:
+            torch.save(state, ckpt_path)
+            print(f"✓ Checkpoint saved: {ckpt_path}")
+        except Exception as e:
+            print(f"✗ Error saving checkpoint: {e}")
+            raise
 
     def _log_metrics(self, metrics_record: Dict[str, float]) -> None:
         log_path = self.output_dir / "metrics.log"
         line = json.dumps(metrics_record)
-        with log_path.open("a", encoding="utf-8") as f:
-            f.write(line + "\n")
-
-
-def run_training(config_path: Optional[str] = None) -> None:
-    if config_path is not None:
-        with open(config_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        cfg = TrainerConfig(**data)
-    else:
-        cfg = TrainerConfig()
-
-    trainer = FasterRCNNTrainer(cfg)
-    trainer.train()
-
-
-if __name__ == "__main__":
-    run_training()
-
-
+        # 使用追加模式，但添加文件锁以避免并发写入冲突
+        import fcntl
+        try:
+            with log_path.open("a", encoding="utf-8") as f:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)  # 获取排他锁
+                f.write(line + "\n")
+                f.flush()  # 确保立即写入
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)  # 释放锁
+        except (ImportError, OSError):
+            # 如果 fcntl 不可用（如 Windows），回退到普通写入
+            # 或者如果文件锁失败，仍然尝试写入
+            with log_path.open("a", encoding="utf-8") as f:
+                f.write(line + "\n")
+                f.flush()

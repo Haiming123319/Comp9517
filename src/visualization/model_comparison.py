@@ -282,4 +282,3 @@ def plot_radar_chart(
     plt.tight_layout()
     plt.savefig(output_path, dpi=300, bbox_inches="tight")
     plt.close()
-

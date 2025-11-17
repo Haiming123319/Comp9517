@@ -1,5 +1,3 @@
-"""训练 EfficientDet 模型。"""
-
 from __future__ import annotations
 
 import argparse
@@ -70,72 +68,147 @@ def main() -> None:
         default="cuda",
         help="Device string.",
     )
-    
+
     args = parser.parse_args()
-    
-    # 加载配置（如果有）
-    config = {}
-    if args.config:
-        config_path = Path(args.config)
-        if config_path.exists():
-            with config_path.open("r", encoding="utf-8") as f:
-                config = json.load(f)
-    
-    # 创建数据集
-    train_dataset = AgroPestDataset(data_root=args.data_root, split="train")
-    val_dataset = AgroPestDataset(data_root=args.data_root, split="valid")
-    
+
+    # Dataset + DataLoader（重要：detection_collate_fn 应返回 List[Tensor], List[Dict]）
+    # 需要 resize 到模型期望的尺寸
+    from effdet import get_efficientdet_config
+    cfg = get_efficientdet_config(f'tf_efficientdet_d{args.compound_coef}')
+    target_size = cfg.image_size[0]  # 假设是正方形
+
+    # 添加 resize 变换
+    from torchvision.transforms import Compose, Resize, ToTensor
+    import torchvision.transforms.functional as F
+
+    class DetectionResize:
+        def __init__(self, size):
+            self.size = size
+
+        def __call__(self, image, target):
+            # Resize image
+            image = F.resize(image, (self.size, self.size))
+            # Scale bounding boxes
+            if 'boxes' in target and target['boxes'].numel() > 0:
+                orig_h, orig_w = target['orig_size']
+                scale_x = self.size / orig_w
+                scale_y = self.size / orig_h
+                target['boxes'][:, [0, 2]] *= scale_x  # x1, x2
+                target['boxes'][:, [1, 3]] *= scale_y  # y1, y2
+            return image, target
+
+    transforms = DetectionResize(target_size)
+
+    train_dataset = AgroPestDataset(data_root=args.data_root, split="train", transforms=transforms)
+    val_dataset   = AgroPestDataset(data_root=args.data_root, split="valid", transforms=transforms)
+
     train_loader = DataLoader(
-        train_dataset,
-        batch_size=args.batch_size,
-        shuffle=True,
-        collate_fn=detection_collate_fn,
-        num_workers=4,
+        train_dataset, batch_size=args.batch_size, shuffle=True,
+        collate_fn=detection_collate_fn, num_workers=4,
     )
     val_loader = DataLoader(
-        val_dataset,
-        batch_size=args.batch_size,
-        shuffle=False,
-        collate_fn=detection_collate_fn,
-        num_workers=4,
+        val_dataset, batch_size=args.batch_size, shuffle=False,
+        collate_fn=detection_collate_fn, num_workers=4,
     )
-    
-    # 创建模型
+
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
+
+    # 注意：num_classes 不要 +1
     model = build_efficientdet(
-        num_classes=train_dataset.num_classes + 1,  # +1 for background
+        num_classes=train_dataset.num_classes,
         compound_coef=args.compound_coef,
         pretrained=True,
-    )
-    model.to(device)
-    
-    # 创建优化器
+        bench="train",
+    ).to(device)
+
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
-    
-    # 训练循环（简化版，实际应该使用完整的训练器）
-    print("Starting training...")
-    print("Note: This is a simplified training script. For full training, use a proper trainer class.")
-    
-    output_dir = Path(args.output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    
-    # 这里应该实现完整的训练循环
-    # 由于 EfficientDet 的训练比较复杂，建议使用专门的训练框架
-    print("\n⚠️  Warning: Full EfficientDet training not implemented in this script.")
-    print("Please use a dedicated EfficientDet training framework or implement a full trainer.")
-    print(f"Model created and saved to {output_dir}")
-    
-    # 保存模型
-    torch.save(
-        {
-            "model_state": model.state_dict(),
-            "config": {
-                "num_classes": train_dataset.num_classes,
-                "compound_coef": args.compound_coef,
-            },
-        },
-        output_dir / "efficientdet_init.pth",
-    )
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=10, gamma=0.1)
+
+    best_val = float("inf")
+
+    print("Starting EfficientDet training...")
+    for epoch in range(args.epochs):
+        model.train()
+        running = 0.0
+        nb = 0
+
+        from tqdm import tqdm
+        for images, targets in tqdm(train_loader, desc=f"Epoch {epoch+1}/{args.epochs} [Train]"):
+            # images: List[Tensor(C,H,W)]；targets: List[{'boxes':(N,4),'labels':(N,)}]
+            # 过滤空GT样本（可选，但建议过滤，避免无标注影响稳定性）
+            keep = []
+            for i, t in enumerate(targets):
+                b = t.get("boxes", None)
+                if b is not None and b.numel() > 0 and b.shape[0] > 0:
+                    keep.append(i)
+            if not keep:
+                continue
+
+            # batch_size=1 时，只处理一个图像
+            batch_images = images[keep[0]].unsqueeze(0).to(device)  # 添加batch维度
+
+            # 为 effdet 准备目标：bbox 和 cls
+            target = targets[keep[0]]
+            batch_targets = {
+                "bbox": target["boxes"].to(device).float(),
+                "cls": target["labels"].to(device).long(),
+            }
+
+            optimizer.zero_grad()
+            loss_dict = model(batch_images, batch_targets)   # DetBenchTrain：返回 dict 或标量
+            loss = loss_dict["loss"] if isinstance(loss_dict, dict) else loss_dict
+            loss.backward()
+            optimizer.step()
+
+            running += float(loss.detach().cpu())
+            nb += 1
+
+        scheduler.step()
+        train_loss = running / max(1, nb)
+
+        # 简单的 val（用 train bench 也能返回 loss；或切 bench='predict' 做推理）
+        model.eval()
+        with torch.no_grad():
+            vloss, vb = 0.0, 0
+            for images, targets in val_loader:
+                keep = []
+                for i, t in enumerate(targets):
+                    b = t.get("boxes", None)
+                    if b is not None and b.numel() > 0 and b.shape[0] > 0:
+                        keep.append(i)
+                if not keep:
+                    continue
+                # batch_size=1 时，只处理一个图像
+                batch_images = images[keep[0]].unsqueeze(0).to(device)
+
+                # 为 effdet 准备目标
+                target = targets[keep[0]]
+                batch_targets = {
+                    "bbox": target["boxes"].to(device).float(),
+                    "cls": target["labels"].to(device).long(),
+                }
+                loss_dict = model(batch_images, batch_targets)
+                loss = loss_dict["loss"] if isinstance(loss_dict, dict) else loss_dict
+                vloss += float(loss.detach().cpu())
+                vb += 1
+            val_loss = vloss / max(1, vb)
+
+        print(f"Epoch {epoch+1}: train_loss={train_loss:.4f}  val_loss={val_loss:.4f}")
+
+        # 保存最佳
+        if val_loss < best_val:
+            best_val = val_loss
+            torch.save({
+                "epoch": epoch + 1,
+                "model_state": model.state_dict(),
+                "optimizer_state": optimizer.state_dict(),
+                "scheduler_state": scheduler.state_dict(),
+                "config": {
+                    "num_classes": train_dataset.num_classes,
+                    "compound_coef": args.compound_coef,
+                },
+            }, Path(args.output_dir) / "efficientdet_best.pth")
+            print(f"  ✓ Saved best model (val_loss: {val_loss:.4f})")
 
 
 if __name__ == "__main__":

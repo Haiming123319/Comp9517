@@ -21,6 +21,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--epochs", type=int, default=0, help="Override number of epochs.")
     parser.add_argument("--batch-size", type=int, default=0, help="Override batch size.")
     parser.add_argument("--device", type=str, default="", help="Override compute device.")
+    parser.add_argument("--resume", type=str, default="", help="Path to checkpoint to resume from.")
     return parser.parse_args()
 
 
@@ -44,6 +45,8 @@ def main() -> None:
         cfg.batch_size = args.batch_size
     if args.device:
         cfg.device = args.device
+    if args.resume:
+        cfg.resume = args.resume
 
     trainer = FasterRCNNTrainer(cfg)
     trainer.train()
@@ -51,5 +54,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
-

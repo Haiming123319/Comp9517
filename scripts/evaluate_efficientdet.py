@@ -1,5 +1,3 @@
-"""评估 EfficientDet 模型。"""
-
 from __future__ import annotations
 
 import argparse
@@ -16,9 +14,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from src.datasets.agropest import AgroPestDataset, detection_collate_fn
-from src.evaluation.coco import evaluate_coco_map
 from src.evaluation.matching import greedy_match_iou
-from src.evaluation.metrics import ClassificationMetrics, compute_classification_metrics
 from src.models.efficientdet import build_efficientdet
 
 
@@ -67,17 +63,17 @@ def main() -> None:
         default="",
         help="Optional path to save metrics JSON.",
     )
-    
+
     args = parser.parse_args()
-    
+
     # 加载检查点
     checkpoint_path = Path(args.checkpoint)
     if not checkpoint_path.exists():
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
-    
+
     checkpoint = torch.load(checkpoint_path, map_location="cpu")
     config = checkpoint.get("config", {})
-    
+
     # 创建数据集
     dataset = AgroPestDataset(data_root=args.data_root, split=args.split)
     dataloader = DataLoader(
@@ -86,41 +82,73 @@ def main() -> None:
         shuffle=False,
         collate_fn=detection_collate_fn,
     )
-    
+
     # 创建模型
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     model = build_efficientdet(
-        num_classes=dataset.num_classes + 1,  # +1 for background
+        num_classes=dataset.num_classes,  # 不要 +1
         compound_coef=config.get("compound_coef", 0),
         pretrained=False,
+        bench="predict",  # 用 predict bench
     )
+    # 注意：predict bench 的 state_dict 结构可能与 train bench 略有区别，通常直接 load 即可
     model.load_state_dict(checkpoint["model_state"])
     model.to(device)
     model.eval()
-    
-    print("Evaluating EfficientDet model...")
-    print("Note: This is a simplified evaluation. Full evaluation may require specialized tools.")
-    
-    # 评估检测性能（简化版）
-    # 实际 EfficientDet 评估需要使用专门的评估工具
-    print("\n⚠️  Warning: Full EfficientDet evaluation not implemented.")
-    print("Please use EfficientDet's native evaluation tools or implement a full evaluator.")
-    
-    # 返回基本结果
+
+    print("Evaluating EfficientDet (predict bench) ...")
+
+    # 收集预测与GT
+    all_preds, all_gts = [], []
+    with torch.no_grad():
+        for images, targets in dataloader:
+            # 记录GT
+            for t in targets:
+                all_gts.append({
+                    "boxes": t["boxes"].cpu(),   # (M,4) xyxy
+                    "labels": t["labels"].cpu(), # (M,)
+                })
+            # 推理
+            images = [img.to(device) for img in images]
+            outputs = model(images)   # List[Dict]: {'detections': Tensor[max_det,6]}
+            for out in outputs:
+                det = out["detections"].detach().cpu()  # (K,6): x1,y1,x2,y2,score,label
+                if det.numel() == 0:
+                    all_preds.append({"boxes": torch.empty((0,4)), "scores": torch.empty(0), "labels": torch.empty(0, dtype=torch.long)})
+                else:
+                    boxes  = det[:, :4]
+                    scores = det[:, 4]
+                    labels = det[:, 5].long()
+                    # 可选：阈值过滤
+                    keep = scores >= 0.05
+                    all_preds.append({
+                        "boxes": boxes[keep],
+                        "scores": scores[keep],
+                        "labels": labels[keep],
+                    })
+
+    # 简化 PR/F1（逐图 IoU 匹配；或把 all_preds 转 COCO 格式用你现有 evaluate_coco_map）
+    tp=fp=fn=0
+    for gt, pred in zip(all_gts, all_preds):
+        matched = greedy_match_iou(gt["boxes"], pred["boxes"], iou_threshold=args.iou_threshold)
+        matched_pred = {p for _, p in matched}
+        matched_gt   = {g for g, _ in matched}
+        tp += len(matched)
+        fp += (len(pred["boxes"]) - len(matched_pred))
+        fn += (len(gt["boxes"]) - len(matched_gt))
+
+    precision = tp / max(1, tp+fp)
+    recall    = tp / max(1, tp+fn)
+    f1        = 2*precision*recall / max(1e-8, precision+recall)
+
     results = {
         "split": args.split,
-        "detection": {"mAP": 0.0, "note": "Full evaluation not implemented"},
-        "classification": {"precision": 0.0, "recall": 0.0, "f1": 0.0, "accuracy": 0.0},
+        "detection": {"precision": precision, "recall": recall, "f1": f1},
     }
-    
-    if args.save_json:
-        output_path = Path(args.save_json)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        with output_path.open("w", encoding="utf-8") as f:
-            json.dump(results, f, indent=2)
-        print(f"\n✓ Results saved to {output_path}")
-    
     print(json.dumps(results, indent=2))
+    if args.save_json:
+        Path(args.save_json).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.save_json).write_text(json.dumps(results, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":

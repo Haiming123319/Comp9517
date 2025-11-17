@@ -1,0 +1,17 @@
+{
+  "split": "test",
+  "detection": {
+    "num_ground_truth": 689,
+    "num_predictions": 0,
+    "num_matched": 0,
+    "precision": 0.0,
+    "recall": 0.0
+  },
+  "classification": {
+    "precision": 0.0,
+    "recall": 0.0,
+    "f1": 0.0,
+    "accuracy": 0.0,
+    "auc": null
+  }
+}

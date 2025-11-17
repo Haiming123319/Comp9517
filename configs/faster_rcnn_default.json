@@ -12,5 +12,5 @@
   "num_workers": 4,
   "device": "cuda",
   "classification_iou": 0.5,
-  "patience": 5
+  "patience": 25
 }
